@@ -140,7 +140,8 @@ class RemoveNodes(TriangulationProcessor):
 
 class ReorderEdges(TriangulationProcessor):
     """Reorganizes the triangulation so that the points that make up the edges (both ocean and land) are consequtive and starting from 0"""
-    def __init__(self):
+    def __init__(self, first_node: int=0):
+        self._first_node = first_node
         return
 
     def __call__(self, nodes, bnd_nodes,tri, lon, lat, flag_points:bool):
@@ -149,9 +150,10 @@ class ReorderEdges(TriangulationProcessor):
         edges = get_boundary_edges(tri)
         msg.plain('Getting nodes of edges og mesh...')
         edge_nodes = get_boundary_nodes(edges)
-
+        if flag_points:
+            return edge_nodes
         msg.plain("Reordering triangulation and possible boundary nodes...")
-        lon, lat, tri, bnd_nodes = force_nodes_as_first_in_triangulation(lon, lat, tri, bnd_nodes, nodes_to_be_first=edge_nodes)
+        lon, lat, tri, bnd_nodes = force_nodes_as_first_in_triangulation(lon, lat, tri, bnd_nodes, nodes_to_be_first=edge_nodes, first_node=self._first_node)
 
         return nodes, bnd_nodes, tri, lon, lat
 
@@ -176,7 +178,8 @@ class ReorderBoundary(TriangulationProcessor):
 
 class Remove3NeighbourTriangles(TriangulationProcessor):
     """Removes triangles containing nodes that have only three neighbours"""
-    def __init__(self):
+    def __init__(self, preserve_boundary_nodes: bool = True):
+        self._preserve_boundary_nodes = preserve_boundary_nodes
         return
 
     def __call__(self, nodes, bnd_nodes,tri, lon, lat, flag_points):
@@ -185,26 +188,28 @@ class Remove3NeighbourTriangles(TriangulationProcessor):
         # msg.plain('Getting nodes of edges og mesh...')
         # bnd_nodes = get_boundary_nodes(bnd_edges)
         msg.plain('Finding nodes with three neighbours...')
-        bad_nodes = find_nodes_with_three_neighbours(tri)
-        
-        if flag_points:
-            return bad_nodes
+        bad_nodes = True
+        ct = 0
 
-        msg.plain('Fixing triangulation...')
-        for bad_node in bad_nodes:
-            # Two triangles contain this node and needs to be joined
-            mask = np.isin(tri, bad_node).any(axis=1)
-            tri1 = tri[mask][0,:]
-            tri2 = tri[mask][1,:]
-            # Modify first triangle by replacing the badd node with the not-common node from the other triangle
-            new_node = tri2[~np.isin(tri2, tri1)]
-            tri[mask.argmax(),: ] = np.where(tri1 == bad_node, new_node, tri1)
-            # Keep old bad node in other triangle thus flagging it for removal in the last step
+        while bad_nodes:
+            bad_nodes = find_nodes_with_three_neighbours(tri, ignore_nodes=bnd_nodes)
             
-
-
-        
-        nodes, bnd_nodes, tri, lon, lat = RemoveNodes(bad_nodes)(nodes, bnd_nodes, tri, lon, lat, flag_points=False)
+            if flag_points:
+                return bad_nodes
+            ct += 1
+            msg.plain(f'[{ct}] Found {len(bad_nodes)} bad triangles ...')
+            for bad_node in bad_nodes:
+                # Two triangles contain this node and needs to be joined
+                mask = np.isin(tri, bad_node).any(axis=1)
+                tri1 = tri[mask][0,:]
+                tri2 = tri[mask][1,:]
+                # Modify first triangle by replacing the badd node with the not-common node from the other triangle
+                new_node = tri2[~np.isin(tri2, tri1)]
+                tri[mask.argmax(),: ] = np.where(tri1 == bad_node, new_node, tri1)
+                # Keep old bad node in other triangle thus flagging it for removal in the last step
+            
+       
+            nodes, bnd_nodes, tri, lon, lat = RemoveNodes(bad_nodes)(nodes, bnd_nodes, tri, lon, lat, flag_points=False)
 
         return nodes, bnd_nodes, tri, lon, lat
         

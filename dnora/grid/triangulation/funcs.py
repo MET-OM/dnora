@@ -34,12 +34,18 @@ def reindex_triangulation_when_nodes_removed(tri, kept_nodes):
 
     return tri_reindexed 
 
-def force_nodes_as_first_in_triangulation(lon, lat, tri, bnd_nodes, nodes_to_be_first):
+def force_nodes_as_first_in_triangulation(lon, lat, tri, bnd_nodes, nodes_to_be_first, first_node):
     """Reorders the index values in old_inds to new_inds and keeps consistens lon, lat and trianulation values"""
-    
+    if first_node:
+        first_ind = nodes_to_be_first.index(first_node)
+        nodes_to_be_first = nodes_to_be_first[first_ind:] + nodes_to_be_first[:first_ind]
+ 
 
     order = np.ones(len(lon)).astype(int)
     order[0:len(nodes_to_be_first)] = nodes_to_be_first
+
+    
+    
     order[len(nodes_to_be_first):] = np.array(list(set(range(len(lon))).difference(set(nodes_to_be_first))))
 
     lon, lat = lon[order], lat[order]
@@ -113,7 +119,7 @@ def get_boundary_nodes(edges):
     return shorelines[shore_ind][:-1]
 
 
-def find_nodes_with_three_neighbours(tri) -> list[int]:
+def find_nodes_with_three_neighbours(tri, ignore_nodes: list[int]) -> list[int]:
     """
     Returns nodes that have exactly three distinct neighboring nodes.
     tri: array of shape (T, 3) with zero-based node indices.
@@ -138,7 +144,8 @@ def find_nodes_with_three_neighbours(tri) -> list[int]:
         np.concatenate([edges[:, 0], edges[:, 1]]),
         minlength=n_nodes
     )
-    return np.where(deg == 3)[0].tolist()
+    nodes_with_three_neighbours = np.where(deg == 3)[0].tolist()
+    return [node for node in nodes_with_three_neighbours if node not in ignore_nodes]
 
 
 def triangle_angles_xy(x, y):

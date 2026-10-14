@@ -59,7 +59,7 @@ class MshReader(DataReader):
     ) -> tuple:
         self.filename = filename
         mesh = meshio.read(self.filename)
-
+        nodeStrings = []
         for cell in mesh.cells:
             if cell.type == "vertex":  # Boundary points
                 nodeStrings = cell.data[:, 0]

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from dnora.grid import Grid, TriGrid
     from dnora.type_manager.dnora_types import DnoraDataType
-    from dnora.type_manager.data_sources import DataSource
+from dnora.type_manager.data_sources import DataSource
 from dnora.read.abstract_readers import DataReader
 from dnora.utils.io import get_url
 from dnora import utils
