@@ -31,6 +31,7 @@ license = {file = "LICENSE"}
 
 [project.optional-dependencies]
 test = ["pytest>=7.0"]
+windninja = ["rasterio>=1.3", "pyproj>=3.4"]
 
 [tool.setuptools]
 license-files = ["LICENSE"]

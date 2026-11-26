@@ -10,4 +10,5 @@ from . import (
     modelrun,
     executer,
     export,
+    windninja,
 )
