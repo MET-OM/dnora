@@ -1,0 +1,219 @@
+import configparser
+import os
+from pathlib import Path
+import subprocess
+
+import numpy as np
+import pytest
+
+from dnora.grid import Grid
+from dnora.modelrun import ModelRun
+from dnora.wind import Wind
+from dnora.windninja import WindNinja, WindNinjaConfig, WindNinjaError, import_dem
+
+rasterio = pytest.importorskip("rasterio")
+pyproj = pytest.importorskip("pyproj")
+
+
+def write_raster(path, values, crs="EPSG:3857", transform=None):
+    values = np.asarray(values, dtype="float32")
+    with rasterio.open(
+        path, "w", driver="GTiff", count=1, dtype=values.dtype, crs=crs,
+        width=values.shape[1], height=values.shape[0], nodata=-9999,
+        transform=transform or rasterio.transform.from_origin(-100, 100, 100, 100),
+    ) as dataset:
+        dataset.write(values, 1)
+
+
+@pytest.fixture
+def adapter(tmp_path):
+    dem = tmp_path / "dem.tif"
+    write_raster(dem, [[10, 20], [30, 40]])
+    return WindNinja(WindNinjaConfig(
+        executable=tmp_path / "WindNinja.AppImage", dem=dem, work_dir=tmp_path / "runs",
+        solver="momentum", variant="extended", timeout=5,
+    ))
+
+
+def test_prepare_and_execute(adapter, monkeypatch):
+    first = adapter.prepare(speed=5, direction=360)
+    second = adapter.prepare(speed=3, direction=270)
+    assert first != second
+    assert (first / "terrain.tif").read_bytes() == adapter.dem.read_bytes()
+    config = configparser.ConfigParser()
+    config.read_string("[run]\n" + (first / "run.cfg").read_text())
+    assert config["run"].getboolean("momentum_flag")
+    assert config["run"].getfloat("input_direction") == 0.0
+    assert config["run"]["elevation_file"] == "terrain.tif"
+    assert config["run"]["output_path"] == "output"
+
+    def fail(command, *, cwd, env, stdout, stderr, check, timeout):
+        assert command == [str(adapter.executable), "run.cfg"]
+        assert cwd == first
+        assert "DISPLAY" not in env and "WAYLAND_DISPLAY" not in env
+        assert env["APPIMAGE_EXTRACT_AND_RUN"] == "1"
+        assert stderr == subprocess.STDOUT and check and timeout == 5
+        stdout.write("solver error\n")
+        raise subprocess.CalledProcessError(2, command)
+
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(WindNinjaError, match=r"extended/momentum.*windninja\.log"):
+        adapter.execute(first)
+    assert (first / "windninja.log").read_text() == "solver error\n"
+
+
+def test_rejects_geographic_dem(adapter):
+    write_raster(adapter.dem, [[10, 20], [30, 40]], crs="EPSG:4326")
+    with pytest.raises(ValueError, match="projected metre CRS"):
+        adapter.prepare(speed=5, direction=270)
+    assert not adapter.work_dir.exists()
+
+
+def test_import_dem_reprojects_grid_bounds_without_changing_bathymetry(tmp_path):
+    source = tmp_path / "source.tif"
+    write_raster(source, [[-5, 12], [35, 56]], crs="EPSG:4326",
+                 transform=rasterio.transform.from_origin(9, 61, 0.5, 0.5))
+    grid = Grid(lon=(9.2, 9.8), lat=(60.2, 60.8))
+    before = grid.ds().copy(deep=True)
+    path = import_dem(grid, tmp_path / "terrain.tif", source=source, resolution_m=1000)
+    with rasterio.open(path) as terrain:
+        assert terrain.crs.to_epsg() == 32632
+        assert terrain.res == (1000, 1000)
+        assert terrain.units == ("m",)
+        assert terrain.tags()["elevation_sources"] == str(source)
+        values = terrain.read(1)
+        assert np.isfinite(values).all()
+        assert values.min() < 0 < values.max()
+        assert values[0].mean() < values[-1].mean()
+        left, bottom, right, top = rasterio.warp.transform_bounds(
+            "EPSG:4326", terrain.crs, 9.2, 60.2, 9.8, 60.8,
+        )
+        assert terrain.bounds.left == pytest.approx(left)
+        assert terrain.bounds.top == pytest.approx(top)
+        assert terrain.bounds.right >= right and terrain.bounds.bottom <= bottom
+    assert grid.ds().identical(before)
+
+
+def test_import_dem_rejects_incomplete_coverage(tmp_path):
+    source = tmp_path / "source.tif"
+    write_raster(source, [[5, 5], [5, 5]], crs="EPSG:4326",
+                 transform=rasterio.transform.from_origin(9, 61, 0.5, 0.5))
+    output = tmp_path / "terrain.tif"
+    grid = Grid(lon=(9.5, 10.5), lat=(60.2, 60.8))
+    with pytest.raises(WindNinjaError, match="does not fully cover"):
+        import_dem(grid, output, source=source, resolution_m=1000)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("solver", ["mass", "momentum"])
+def test_prepare_gridded_at_fixed_resolution(adapter, solver):
+    model = WindNinja(WindNinjaConfig(
+        adapter.executable, adapter.dem, adapter.work_dir, solver=solver,
+        mesh_resolution_m=200 if solver == "mass" else None, output_resolution_m=300,
+    ))
+    speed = adapter.dem.parent / "speed.tif"
+    direction = adapter.dem.parent / "direction.tif"
+    write_raster(speed, [[5, 6], [7, 8]])
+    write_raster(direction, [[270, 275], [280, 285]])
+    run_dir = model.prepare_gridded(speed_grid=speed, direction_grid=direction)
+    config = configparser.ConfigParser()
+    config.read_string("[run]\n" + (run_dir / "run.cfg").read_text())
+    assert config["run"]["initialization_method"] == "griddedInitialization"
+    assert config["run"].getboolean("momentum_flag") == (solver == "momentum")
+    assert config["run"].getfloat("geotiff_out_resolution") == 300
+    if solver == "mass":
+        assert config["run"].getfloat("mesh_resolution") == 200
+        assert "mesh_choice" not in config["run"]
+    else:
+        assert config["run"]["mesh_choice"] == "coarse"
+        assert "mesh_resolution" not in config["run"]
+    assert (run_dir / config["run"]["input_speed_grid"]).read_bytes() == speed.read_bytes()
+    assert (run_dir / config["run"]["input_dir_grid"]).read_bytes() == direction.read_bytes()
+
+
+def test_decodes_components_before_interpolation(adapter):
+    run_dir = adapter.prepare(speed=5, direction=0)
+    write_raster(run_dir / "output/case_vel.tif", [[10, 10], [4, 4]])
+    write_raster(run_dir / "output/case_ang.tif", [[359, 1], [359, 1]])
+    to_lonlat = pyproj.Transformer.from_crs(3857, 4326, always_xy=True)
+    outside_lon, _ = to_lonlat.transform(500, 0)
+    _, north_lat = to_lonlat.transform(0, 50)
+    _, south_lat = to_lonlat.transform(0, -50)
+    grid = Grid(lon=[0, outside_lon], lat=[south_lat, 0, north_lat])
+    wind = adapter.decode(run_dir, grid=grid, time="2020-01-01T01:00:00+01:00")
+
+    assert isinstance(wind, Wind)
+    assert wind.size() == (1, 3, 2)
+    np.testing.assert_array_equal(wind.time(), [np.datetime64("2020-01-01")])
+    east, north = wind.ds()["u"].values, wind.ds()["v"].values
+    np.testing.assert_allclose(east[0, :, 0], 0, atol=1e-12)
+    np.testing.assert_allclose(north[0, :, 0], -np.array([4, 7, 10]) * np.cos(np.deg2rad(1)))
+    assert np.isnan(east[0, :, 1]).all()
+    assert np.isnan(north[0, :, 1]).all()
+
+
+def test_rotates_grid_north_and_preserves_nodata(adapter):
+    run_dir = adapter.prepare(speed=5, direction=0)
+    transform = rasterio.transform.from_origin(740_000, 6_600_000, 100, 100)
+    write_raster(run_dir / "output/case_vel.tif", [[5, 5], [5, -9999]], "EPSG:32633", transform)
+    write_raster(run_dir / "output/case_ang.tif", [[0, 0], [0, 0]], "EPSG:32633", transform)
+
+    to_lonlat = pyproj.Transformer.from_crs(32633, 4326, always_xy=True)
+    east, north = 740_050, 6_599_850
+    lon, lat = to_lonlat.transform(east, north)
+    north_lon, north_lat = to_lonlat.transform(east, north + 1)
+    angle, _, _ = pyproj.Geod(ellps="WGS84").inv(lon, lat, north_lon, north_lat)
+    assert angle > 1
+    midpoint_lon, _ = to_lonlat.transform(east + 50, north)
+    wind = adapter.decode(run_dir, grid=Grid(lon=[lon, midpoint_lon], lat=lat), time="2020-01-01")
+    u_values, v_values = wind.ds()["u"].values, wind.ds()["v"].values
+    np.testing.assert_allclose(u_values[0, 0, 0], -5 * np.sin(np.deg2rad(angle)), atol=1e-6)
+    np.testing.assert_allclose(v_values[0, 0, 0], -5 * np.cos(np.deg2rad(angle)), atol=1e-6)
+    assert np.isnan(u_values[0, 0, 1]) and np.isnan(v_values[0, 0, 1])
+
+
+def test_rejects_misaligned_outputs(adapter):
+    run_dir = adapter.prepare(speed=5, direction=0)
+    write_raster(run_dir / "output/case_vel.tif", [[5, 5], [5, 5]])
+    write_raster(run_dir / "output/case_ang.tif", [[0, 0], [0, 0]], transform=
+                 rasterio.transform.from_origin(-50, 100, 100, 100))
+    with pytest.raises(WindNinjaError, match="share one projected north-up grid"):
+        adapter.decode(run_dir, grid=Grid(lon=0, lat=0), time="2020-01-01")
+
+
+def test_rejects_unreadable_outputs_with_windninja_error(adapter):
+    run_dir = adapter.prepare(speed=5, direction=0)
+    (run_dir / "output/case_vel.tif").write_bytes(b"not a GeoTIFF")
+    write_raster(run_dir / "output/case_ang.tif", [[0, 0], [0, 0]])
+    with pytest.raises(WindNinjaError, match=r"Could not read.*windninja\.log"):
+        adapter.decode(run_dir, grid=Grid(lon=0, lat=0), time="2020-01-01")
+
+
+@pytest.mark.parametrize("solver", ["mass", "momentum"])
+def test_big_butte_appimage(tmp_path, solver):
+    executable = os.environ.get("DNORA_WINDNINJA_EXECUTABLE")
+    terrain = os.environ.get("DNORA_WINDNINJA_DEM")
+    if not executable or not terrain:
+        pytest.skip("Set DNORA_WINDNINJA_EXECUTABLE and DNORA_WINDNINJA_DEM (Big Butte)")
+
+    with rasterio.open(terrain) as dem:
+        lon, lat = pyproj.Transformer.from_crs(dem.crs, 4326, always_xy=True).transform(
+            (dem.bounds.left + dem.bounds.right) / 2, (dem.bounds.bottom + dem.bounds.top) / 2,
+        )
+    grid = Grid(lon=np.linspace(lon - 0.01, lon + 0.01, 7), lat=np.linspace(lat - 0.01, lat + 0.01, 7))
+    adapter = WindNinja(WindNinjaConfig(executable, terrain, tmp_path, solver=solver))
+    model = ModelRun(grid)
+    model["wind"] = adapter.run(speed=5, direction=270, grid=grid, time="2020-01-01")
+    wind = model.wind()
+    assert wind.size() == (1, 7, 7)
+    np.testing.assert_array_equal(wind.lon(), grid.lon())
+    np.testing.assert_array_equal(wind.lat(), grid.lat())
+    assert np.isfinite(wind.u()).all() and np.isfinite(wind.v()).all()
+    assert wind.u().mean() > 0
+    run_dir = Path(wind.ds().attrs["windninja_run_dir"])
+    assert (run_dir / "windninja.log").stat().st_size > 0
+    assert (run_dir / "run.cfg").is_file()
+    assert (run_dir / "terrain.tif").is_file()
+    assert len(list((run_dir / "output").glob("*.tif"))) == 2
