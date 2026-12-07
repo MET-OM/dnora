@@ -88,8 +88,86 @@ model["wind"] = adapter.run(
 	or a conventional CLI.
 - `variant` identifies the explicitly configured build (`standard` by
 	default), independently of `solver`. The adapter always uses the given
-	executable and never falls back to another one. Extended solver options
-	and automatic time-series runs are not implemented.
+	executable and never falls back to another one. Automatic time-series runs
+	are not implemented.
+
+### Extended OpenFOAM 11 momentum solver
+
+Use the extended WindNinja executable with `solver="momentum"` and
+`variant="extended"`. Each option is independent and off by default:
+
+- `roughness_length_grid`: a single-band GeoTIFF of aerodynamic roughness
+	lengths (`z0`, in metres). It must match the DEM's CRS, transform, and
+	dimensions exactly, with finite positive values and no NoData. The solver
+	samples it per wall face and uses it for the neutral wind profiles. It
+	treats custom `z0` as effective ground roughness, without a separate
+	vegetation height or displacement. No land-cover-to-roughness conversion
+	is performed.
+- `spatial_wind=True`: use `prepare_gridded` or `run_gridded` with speed in
+	m/s and wind-from directions clockwise from grid north. Leave a margin
+	around the DEM when preparing the rasters for WindNinja's mesh resampling.
+	The initial interior and lateral inflow use local projected wind;
+	outflow is determined by the solved flux on each face. The input is one
+	reference-height wind field, not a time series or a 3-D atmospheric profile.
+- `turbulence_model="realizableKE"`: select OpenFOAM's realizable k-epsilon
+	RAS model. Omit it to retain the existing `RNGkEpsilon` model on OpenFOAM 11.
+
+For example, add these options to a NORA3 run:
+
+```shell
+python examples/windninja_nora3.py \
+	--executable /path/to/WindNinja-extended.AppImage \
+	--dem /path/to/terrain-utm32.tif --solver momentum \
+	--roughness-length-grid /path/to/z0-utm32.tif \
+	--spatial-wind --turbulence-model realizableKE \
+	--time 2022-04-01T12:00:00Z --resolution 200
+```
+
+For legacy behavior, keep using the standard executable and omit all three
+options. The extended executable also uses the legacy path when they are
+omitted. The spatial options require a new OpenFOAM case.
+
+With `--roughness-length-grid`, `comparison.png` includes a logarithmic map
+of the staged `roughness.tif` in metres alongside terrain and the input and
+output wind. The map shows the supplied raster, not the resampled OpenFOAM
+wall-face values.
+
+#### Import roughness with a reader
+
+[Copernicus GLO-30](https://registry.opendata.aws/copernicus-dem/) supplies
+surface elevation, not aerodynamic roughness length. Keep elevation and
+roughness as separate inputs:
+
+- [CORINE Land Cover](https://www.eea.europa.eu/data-and-maps/data/copernicus-land-monitoring-service-corine)
+	supplies classes, not lengths. Use the original class raster (not a rendered
+	map) and a lookup keyed by its actual pixel codes. The 100 m product can
+	miss narrow fjord features, and reprojection does not add detail.
+- [Global Wind Atlas 4](https://globalwindatlas.info/en/about/dataset)
+	derives roughness from ESA WorldCover and tree-height data. For an available
+	metre-valued export, use a direct raster reader without a class lookup.
+	WindNinja requires positive lengths. Set `zero_roughness_m` explicitly only
+	if valid zero pixels mean water; NoData is not replaced.
+
+```python
+from dnora.windninja import RasterRoughness, import_roughness
+
+z0 = import_roughness(
+		"terrain.tif", "roughness.tif",
+		reader=RasterRoughness("land-cover.tif", class_to_z0=my_class_lookup),
+)
+# Pass z0 as roughness_length_grid in WindNinjaConfig.
+```
+
+Like other DNORA reader-based workflows, data acquisition is separate from
+the model. A custom roughness reader receives the open DEM dataset and
+returns an aligned 2-D array in metres and a dictionary of provenance tags.
+The bundled `RasterRoughness` samples local rasters or accessible remote
+rasters by nearest neighbor and checks for complete coverage. The NORA3
+example accepts it via `--roughness-source`, with `--roughness-classes`
+for a JSON code-to-metres lookup or `--zero-roughness-m` for physical rasters.
+The [WorldCover example lookup](examples/windninja_worldcover_demo_z0.json)
+is illustrative: it uses fixed forest and shrub lengths, not Global Wind
+Atlas's tree-height method. It is not a CORINE lookup or a calibration.
 
 ### NORA3 smoke test with plots
 
@@ -104,9 +182,12 @@ python examples/windninja_nora3.py \
 
 Choose an available NORA3 hour with `--time`, or use `--date YYYY-MM-DD` for
 midnight UTC. `--resolution` is the native GeoTIFF pixel spacing in metres.
-With `--solver mass` it also sets the simulation mesh spacing. With
-`--solver momentum`, use `--mesh-choice coarse|medium|fine` to select the
-OpenFOAM mesh preset; the output pixel spacing does not set that mesh.
+Use `--mesh-resolution` to set the nominal simulation mesh spacing in metres
+independently of the output pixels. For example, `--solver momentum
+--mesh-resolution 50 --resolution 50` requests a 50 m near-terrain mesh and
+50 m output pixels; the OpenFOAM mesh is coarser aloft. Without an explicit
+mesh spacing, mass uses `--resolution` and momentum uses the `--mesh-choice`
+preset (coarse by default). Do not combine `--mesh-resolution` and `--mesh-choice`.
 Momentum needs an OpenFOAM-enabled executable and still uses a domain-mean
 inlet with standard WindNinja.
 
@@ -178,6 +259,22 @@ python examples/windninja_western_norway.py \
 	--time 2022-04-01T12:00:00Z --dem-resolution 50 --resolution 200 --solver mass \
 	--work-dir windninja-runs/western-norway
 ```
+
+For an extended momentum comparison across the same sites, generate an
+illustrative roughness raster independently for each DEM:
+
+```shell
+python examples/windninja_western_norway.py \
+	--executable /path/to/WindNinja-extended.AppImage \
+	--solver momentum --spatial-wind --turbulence-model realizableKE \
+	--illustrative-roughness --time 2022-04-01T12:00:00Z \
+	--dem-resolution 50 --resolution 200 --work-dir windninja-runs/extended
+```
+
+The demo assigns 0.0002 m at elevations at or below sea level and 0.1 m
+elsewhere. This is a comparison aid, not a calibrated roughness map. Each
+site gets its own four-panel `comparison.png`. Use `--roughness-length-grid`
+with one site instead to supply a measured or land-cover-derived raster.
 
 Omit `--site` to run all four, or repeat it to select a subset (for example,
 `--site bergen --site sulafjord`). Edit the template's `SITES` bounds to
