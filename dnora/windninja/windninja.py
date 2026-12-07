@@ -39,6 +39,9 @@ class WindNinjaConfig:
     timeout: float | None = None
     mesh_resolution_m: float | None = None
     output_resolution_m: float | None = None
+    roughness_length_grid: str | Path | None = None
+    spatial_wind: bool = False
+    turbulence_model: Literal["RNGkEpsilon", "realizableKE"] | None = None
 
     def __post_init__(self):
         if self.solver not in ("mass", "momentum"):
@@ -57,8 +60,13 @@ class WindNinjaConfig:
                 continue
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
-        if self.mesh_resolution_m is not None and self.solver != "mass":
-            raise ValueError("mesh_resolution_m is supported only with the mass solver")
+        if self.turbulence_model not in (None, "RNGkEpsilon", "realizableKE"):
+            raise ValueError("turbulence_model must be RNGkEpsilon or realizableKE")
+        if (
+            self.roughness_length_grid is not None or self.spatial_wind
+            or self.turbulence_model is not None
+        ) and (self.solver != "momentum" or self.variant != "extended"):
+            raise ValueError("Spatial inputs and turbulence_model require extended momentum WindNinja")
 
 
 class WindNinja:
@@ -72,6 +80,8 @@ class WindNinja:
 
     def prepare(self, *, speed: float, direction: float) -> Path:
         """Stage one domain-average run (m/s, degrees clockwise from true north)."""
+        if self.config.spatial_wind:
+            raise ValueError("spatial_wind requires prepare_gridded or run_gridded")
         if not math.isfinite(speed) or speed < 0:
             raise ValueError("speed must be finite and nonnegative")
         if not math.isfinite(direction) or not 0 <= direction <= 360:
@@ -131,6 +141,18 @@ class WindNinja:
                                 "in the DEM CRS and cover the DEM"
                             )
                         layout = grid_layout
+            roughness = self.config.roughness_length_grid
+            if roughness is not None:
+                roughness = Path(roughness).expanduser()
+                with rasterio.open(roughness) as raster:
+                    if (
+                        raster.driver != "GTiff" or raster.count != 1 or raster.crs != dem.crs
+                        or raster.shape != dem.shape or raster.transform != dem.transform
+                    ):
+                        raise ValueError("Roughness GeoTIFF must align exactly with the DEM")
+                    values = raster.read(1, masked=True)
+                    if np.ma.getmaskarray(values).any() or not np.isfinite(values).all() or (values <= 0).any():
+                        raise ValueError("Roughness lengths must be finite, positive metres with no NoData")
 
         self.work_dir.mkdir(parents=True, exist_ok=True)
         run_dir = Path(tempfile.mkdtemp(prefix="windninja-", dir=self.work_dir))
@@ -153,6 +175,13 @@ class WindNinja:
             "write_geotiff_output": "true",
             "output_path": "output",
         }
+        if roughness is not None:
+            shutil.copyfile(roughness, run_dir / "roughness.tif")
+            settings["roughness_length_grid"] = "roughness.tif"
+        if self.config.spatial_wind:
+            settings["spatial_wind"] = "true"
+        if self.config.turbulence_model is not None:
+            settings["turbulence_model"] = self.config.turbulence_model
         if self.config.mesh_resolution_m is None:
             settings["mesh_choice"] = self.config.mesh_choice
         else:

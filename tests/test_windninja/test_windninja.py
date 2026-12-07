@@ -1,6 +1,8 @@
 import configparser
+from dataclasses import replace
 import os
 from pathlib import Path
+import re
 import subprocess
 
 import numpy as np
@@ -9,7 +11,7 @@ import pytest
 from dnora.grid import Grid
 from dnora.modelrun import ModelRun
 from dnora.wind import Wind
-from dnora.windninja import WindNinja, WindNinjaConfig, WindNinjaError, import_dem
+from dnora.windninja import RasterRoughness, WindNinja, WindNinjaConfig, WindNinjaError, import_dem, import_roughness
 
 rasterio = pytest.importorskip("rasterio")
 pyproj = pytest.importorskip("pyproj")
@@ -107,11 +109,54 @@ def test_import_dem_rejects_incomplete_coverage(tmp_path):
     assert not output.exists()
 
 
-@pytest.mark.parametrize("solver", ["mass", "momentum"])
-def test_prepare_gridded_at_fixed_resolution(adapter, solver):
+def test_import_roughness_land_cover(adapter):
+    from rasterio.warp import transform_bounds
+
+    source = adapter.dem.parent / "cover.tif"
+    bounds = transform_bounds("EPSG:3857", "EPSG:4326", -100, -100, 100, 100)
+    transform = rasterio.transform.from_bounds(*bounds, 4, 4)
+    write_raster(source, np.repeat(np.repeat([[311, 523], [231, 111]], 2, axis=0), 2, axis=1),
+                 crs="EPSG:4326", transform=transform)
+    lookup = {311: 1, 523: 0.0002, 231: 0.03, 111: 0.5}
+    path = import_roughness(adapter.dem, source.with_name("z0.tif"), reader=RasterRoughness(source, lookup))
+    model = WindNinja(replace(adapter.config, roughness_length_grid=path))
+    run = model.prepare(speed=5, direction=270)
+    with rasterio.open(run / "roughness.tif") as roughness, rasterio.open(adapter.dem) as terrain:
+        assert (roughness.crs, roughness.transform, roughness.shape) == (terrain.crs, terrain.transform, terrain.shape)
+        np.testing.assert_allclose(roughness.read(1), [[1, 0.0002], [0.03, 0.5]])
+        assert roughness.units == ("m",)
+        assert roughness.tags()["roughness_source"] == str(source)
+
+
+def test_import_roughness_zero_is_not_nodata(adapter):
+    source = adapter.dem.parent / "raw-z0.tif"
+    path = source.with_name("aligned-z0.tif")
+    write_raster(source, [[0, 0.2], [0.1, 0.3]])
+    with pytest.raises(ValueError, match="finite, positive"):
+        import_roughness(adapter.dem, path, reader=RasterRoughness(source))
+    reader = RasterRoughness(source, zero_roughness_m=0.0002)
+    import_roughness(adapter.dem, path, reader=reader)
+    with rasterio.open(path) as roughness:
+        np.testing.assert_allclose(roughness.read(1), [[0.0002, 0.2], [0.1, 0.3]])
+    write_raster(source, [[0, -9999]])
+    missing = path.with_name("missing-z0.tif")
+    with pytest.raises(ValueError, match="cover the entire DEM"):
+        import_roughness(adapter.dem, missing, reader=reader)
+    assert not missing.exists()
+
+
+def test_import_roughness_rejects_unmapped_land_cover(adapter):
+    classes = adapter.dem.parent / "classes.tif"
+    write_raster(classes, [[523, 311], [523, 523]])
+    with pytest.raises(ValueError, match="No roughness length for land-cover codes:.*311"):
+        import_roughness(adapter.dem, classes.with_name("z0.tif"), reader=RasterRoughness(classes, {523: 0.0002}))
+
+
+@pytest.mark.parametrize("solver,mesh_resolution", [("mass", 200), ("momentum", None), ("momentum", 50)])
+def test_prepare_gridded_at_fixed_resolution(adapter, solver, mesh_resolution):
     model = WindNinja(WindNinjaConfig(
         adapter.executable, adapter.dem, adapter.work_dir, solver=solver,
-        mesh_resolution_m=200 if solver == "mass" else None, output_resolution_m=300,
+        mesh_resolution_m=mesh_resolution, output_resolution_m=300,
     ))
     speed = adapter.dem.parent / "speed.tif"
     direction = adapter.dem.parent / "direction.tif"
@@ -123,14 +168,53 @@ def test_prepare_gridded_at_fixed_resolution(adapter, solver):
     assert config["run"]["initialization_method"] == "griddedInitialization"
     assert config["run"].getboolean("momentum_flag") == (solver == "momentum")
     assert config["run"].getfloat("geotiff_out_resolution") == 300
-    if solver == "mass":
-        assert config["run"].getfloat("mesh_resolution") == 200
+    assert not {"roughness_length_grid", "spatial_wind", "turbulence_model"} & config["run"].keys()
+    if mesh_resolution is not None:
+        assert config["run"].getfloat("mesh_resolution") == mesh_resolution
+        assert config["run"]["units_mesh_resolution"] == "m"
         assert "mesh_choice" not in config["run"]
     else:
         assert config["run"]["mesh_choice"] == "coarse"
         assert "mesh_resolution" not in config["run"]
     assert (run_dir / config["run"]["input_speed_grid"]).read_bytes() == speed.read_bytes()
     assert (run_dir / config["run"]["input_dir_grid"]).read_bytes() == direction.read_bytes()
+
+
+def test_prepare_extended_momentum(adapter):
+    roughness = adapter.dem.parent / "local-z0.tif"
+    write_raster(roughness, [[0.0002, 0.01], [0.1, 0.4]])
+    model = WindNinja(replace(
+        adapter.config, roughness_length_grid=roughness, spatial_wind=True,
+        turbulence_model="realizableKE",
+    ))
+    with pytest.raises(ValueError, match="requires prepare_gridded"):
+        model.prepare(speed=5, direction=270)
+    run_dir = model.prepare_gridded(speed_grid=adapter.dem, direction_grid=adapter.dem)
+    config = configparser.ConfigParser()
+    config.read_string("[run]\n" + (run_dir / "run.cfg").read_text())
+    assert config["run"].getboolean("spatial_wind")
+    assert config["run"]["turbulence_model"] == "realizableKE"
+    assert (run_dir / config["run"]["roughness_length_grid"]).read_bytes() == roughness.read_bytes()
+
+
+@pytest.mark.parametrize("values, message", [
+    ([[0.1]], "align exactly"),
+    ([[0.1, 0], [0.2, 0.3]], "finite, positive"),
+    ([[0.1, -9999], [0.2, 0.3]], "no NoData"),
+])
+def test_rejects_invalid_roughness_grid(adapter, values, message):
+    roughness = adapter.dem.parent / "local-z0.tif"
+    write_raster(roughness, values)
+    model = WindNinja(replace(adapter.config, roughness_length_grid=roughness))
+    with pytest.raises(ValueError, match=message):
+        model.prepare(speed=5, direction=270)
+    assert not adapter.work_dir.exists()
+
+
+@pytest.mark.parametrize("solver, variant", [("mass", "extended"), ("momentum", "standard")])
+def test_extended_settings_require_extended_momentum(adapter, solver, variant):
+    with pytest.raises(ValueError, match="require extended momentum"):
+        replace(adapter.config, solver=solver, variant=variant, turbulence_model="realizableKE")
 
 
 def test_decodes_components_before_interpolation(adapter):
@@ -217,3 +301,56 @@ def test_big_butte_appimage(tmp_path, solver):
     assert (run_dir / "run.cfg").is_file()
     assert (run_dir / "terrain.tif").is_file()
     assert len(list((run_dir / "output").glob("*.tif"))) == 2
+
+
+def test_big_butte_extended_momentum(tmp_path, monkeypatch):
+    executable = os.environ.get("DNORA_WINDNINJA_EXTENDED_EXECUTABLE")
+    terrain = os.environ.get("DNORA_WINDNINJA_DEM")
+    if not executable or not terrain:
+        pytest.skip("Set DNORA_WINDNINJA_EXTENDED_EXECUTABLE and DNORA_WINDNINJA_DEM (Big Butte)")
+
+    with rasterio.open(terrain) as dem:
+        transform, crs = dem.transform, dem.crs
+        rows, cols = np.indices(dem.shape)
+        height, width = dem.shape
+    roughness, speed, direction = (tmp_path / f"{name}.tif" for name in ("z0", "speed", "direction"))
+    zones = [0.0002, 0.016, 0.35]
+    write_raster(roughness, np.choose(3 * rows // height, zones), crs, transform)
+    padding = 8
+    wind_transform = transform * rasterio.Affine.translation(-padding, -padding)
+    write_raster(speed, np.pad(4 + 5 * rows / (height - 1), padding, mode="edge"), crs, wind_transform)
+    write_raster(direction, np.pad(235 + 70 * cols / (width - 1), padding, mode="edge"), crs, wind_transform)
+
+    adapter = WindNinja(WindNinjaConfig(
+        executable, terrain, tmp_path, solver="momentum", variant="extended", spatial_wind=True,
+        roughness_length_grid=roughness, turbulence_model="realizableKE",
+    ))
+    run_dir = adapter.prepare_gridded(speed_grid=speed, direction_grid=direction)
+    monkeypatch.setenv("CPL_TMPDIR", str(run_dir))
+    monkeypatch.setenv("NINJAFOAM_ITERATIONS", "100")
+    adapter.execute(run_dir)
+
+    (solver_log,) = run_dir.glob("NINJAFOAM_*/log.simpleFoam")
+    assert "Selecting RAS turbulence model realizableKE" in solver_log.read_text()
+    case = solver_log.parent
+    assert "Applied spatial momentum initial conditions" in (case / "log.applyInit").read_text()
+    initial_fields = min(
+        (path.parent for path in case.glob("*/U") if "inletValue" in path.read_text()),
+        key=lambda path: float(path.name),
+    )
+    roughness_field = (initial_fields / "nut").read_text()
+    roughness_values = re.search(r"z0\s+nonuniform List<scalar>\s+\d+\s*\(([^)]*)\)", roughness_field)[1]
+    np.testing.assert_allclose(np.unique(np.fromstring(roughness_values, sep=" ")), zones, rtol=1e-5)
+    velocity_field = (initial_fields / "U").read_text()
+    assert re.search(r"internalField\s+nonuniform List<vector>", velocity_field)
+    inlet_values = re.findall(r"inletValue\s+nonuniform List<vector>\s+\d+\s*\((.*?)\)\s*;", velocity_field, re.S)
+    assert len(inlet_values) == 4
+    north_components = [
+        np.fromstring(values.replace("(", " ").replace(")", " "), sep=" ")[1::3]
+        for values in inlet_values
+    ]
+    assert any(values.min() < 0 < values.max() for values in north_components)
+    (speed_output,) = (run_dir / "output").glob("*_vel.tif")
+    with rasterio.open(speed_output) as output:
+        values = output.read(1, masked=True).compressed()
+        assert values.size and np.isfinite(values).all() and np.ptp(values) > 0
