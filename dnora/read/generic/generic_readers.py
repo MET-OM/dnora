@@ -61,7 +61,8 @@ def create_filelist(filename: Union[str, list[str]], folder: str) -> list[str]:
 
     filepath = get_url(folder, filename, get_list=True)
 
-    if len(filepath) == 1:
+    # A single remote URL (http, https, ftp) is not a local glob pattern
+    if len(filepath) == 1 and not re.match(r"(https?|ftp)://", filepath[0]):
         filepath = glob.glob(filepath[0])
     return filepath
 
