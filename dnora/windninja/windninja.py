@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 import numpy as np
 import pandas as pd
@@ -69,11 +69,18 @@ class WindNinjaConfig:
             raise ValueError("Spatial inputs and turbulence_model require extended momentum WindNinja")
 
 
+class _WindReader(Protocol):
+    def __call__(
+        self, *, dem: str | Path, time: str | pd.Timestamp, folder: Path,
+    ) -> tuple[Path, Path]: ...
+
+
 class WindNinja:
     """Run a local WindNinja executable without requiring a GUI."""
 
-    def __init__(self, config: WindNinjaConfig):
+    def __init__(self, config: WindNinjaConfig, *, wind_reader: _WindReader | None = None):
         self.config = config
+        self.wind_reader = wind_reader
         self.executable = Path(config.executable).expanduser().resolve()
         self.dem = Path(config.dem).expanduser().resolve()
         self.work_dir = Path(config.work_dir).expanduser().resolve()
@@ -81,7 +88,7 @@ class WindNinja:
     def prepare(self, *, speed: float, direction: float) -> Path:
         """Stage one domain-average run (m/s, degrees clockwise from true north)."""
         if self.config.spatial_wind:
-            raise ValueError("spatial_wind requires prepare_gridded or run_gridded")
+            raise ValueError("spatial_wind requires prepare_gridded or a wind_reader")
         if not math.isfinite(speed) or speed < 0:
             raise ValueError("speed must be finite and nonnegative")
         if not math.isfinite(direction) or not 0 <= direction <= 360:
@@ -99,6 +106,14 @@ class WindNinja:
             "input_speed_grid": "input_speed.tif",
             "input_dir_grid": "input_direction.tif",
         }, {"input_speed.tif": speed_grid, "input_direction.tif": direction_grid})
+
+    def prepare_from_reader(self, *, time: str | pd.Timestamp) -> Path:
+        """Read winds around the DEM, then stage them for one run."""
+        if self.wind_reader is None:
+            raise ValueError("prepare_from_reader requires a wind_reader")
+        with tempfile.TemporaryDirectory() as scratch:
+            speed_grid, direction_grid = self.wind_reader(dem=self.dem, time=time, folder=Path(scratch))
+            return self.prepare_gridded(speed_grid=speed_grid, direction_grid=direction_grid)
 
     def _prepare(self, initialization, grids=None) -> Path:
         import rasterio
@@ -227,9 +242,19 @@ class WindNinja:
                     timeout=self.config.timeout,
                 )
         except (OSError, subprocess.SubprocessError) as exc:
+            details = ""
+            if isinstance(exc, subprocess.CalledProcessError):
+                try:
+                    with log_path.open("rb") as failed_log:
+                        failed_log.seek(-min(8192, log_path.stat().st_size), os.SEEK_END)
+                        lines = failed_log.read().decode("utf-8", errors="replace").strip().splitlines()
+                    if lines:
+                        details = "\nWindNinja output (last lines):\n" + "\n".join(lines[-12:])
+                except OSError:
+                    pass
             raise WindNinjaError(
                 f"WindNinja {self.config.variant}/{self.config.solver} failed: "
-                f"{exc}. Log path: {log_path}"
+                f"{exc}. Log path: {log_path}{details}"
             ) from exc
 
     def decode(self, run_dir: Path, *, grid: Grid, time: str | pd.Timestamp) -> Wind:
@@ -237,11 +262,19 @@ class WindNinja:
         return self._decode(Path(run_dir).resolve(), *_target(grid, time))
 
     def run(
-        self, *, speed: float, direction: float, grid: Grid, time: str | pd.Timestamp
+        self, *, grid: Grid, time: str | pd.Timestamp,
+        speed: float | None = None, direction: float | None = None,
     ) -> Wind:
-        """Run one domain-average snapshot and return DNORA wind on grid."""
+        """Run one snapshot using the reader or a scalar wind, and return DNORA Wind."""
         target = _target(grid, time)
-        run_dir = self.prepare(speed=speed, direction=direction)
+        if self.wind_reader is not None:
+            if speed is not None or direction is not None:
+                raise ValueError("Pass a wind_reader or speed and direction, not both")
+            run_dir = self.prepare_from_reader(time=target[2])
+        else:
+            if speed is None or direction is None:
+                raise ValueError("Pass a wind_reader or both speed and direction")
+            run_dir = self.prepare(speed=speed, direction=direction)
         self.execute(run_dir)
         return self._decode(run_dir, *target)
 

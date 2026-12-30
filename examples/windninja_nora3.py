@@ -8,77 +8,20 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import pandas as pd
 import rasterio
-import xarray as xr
 from matplotlib.colors import LogNorm
 from matplotlib.figure import Figure
-from pyproj import CRS, Proj, Transformer
 from rasterio.plot import plotting_extent
-from rasterio.transform import from_origin
 from rasterio.warp import transform_bounds
-from scipy.interpolate import RegularGridInterpolator
 
 from dnora.grid import Grid
-from dnora.windninja import RasterRoughness, WindNinja, WindNinjaConfig, WindNinjaError, import_dem, import_roughness
+from dnora.windninja import (
+    RasterRoughness, WindNinja, WindNinjaConfig, WindNinjaError, WindNinjaReaderNORA3,
+    import_dem, import_roughness,
+)
 
 
-NORA3_URL = "https://thredds.met.no/thredds/dodsC/nora3_subset_atmos/atm_hourly_v2"
-NORA3_SPACING = 3000
 DEFAULT_RESOLUTION = 200
 CONTOUR_INTERVAL = 100
-
-
-def stage_nora3(source, time, dem, folder):
-    with rasterio.open(dem) as terrain:
-        bounds = terrain.bounds
-        terrain_crs = CRS.from_wkt(terrain.crs.to_wkt())
-
-    spacing = NORA3_SPACING
-    east = np.arange(bounds.left - spacing, bounds.right + 2 * spacing, spacing)
-    north = np.arange(bounds.top + spacing, bounds.bottom - 2 * spacing, -spacing)
-    east_grid, north_grid = np.meshgrid(east, north)
-    with xr.open_dataset(source, engine="netcdf4") as data:
-        if data.height4.values.tolist() != [10.0]:
-            raise ValueError("Expected the NORA3 10 m wind variables")
-        nora3_crs = CRS.from_cf(data.projection_lambert.attrs)
-        to_nora3 = Transformer.from_crs(terrain_crs, nora3_crs, always_xy=True)
-        model_x, model_y = to_nora3.transform(east_grid, north_grid)
-        slices = {}
-        for name, coordinates in (("x", model_x), ("y", model_y)):
-            axis = data[name].values
-            low, high = np.searchsorted(axis, [coordinates.min(), coordinates.max()])
-            slices[name] = slice(max(0, low - 1), high + 1)
-        if time.to_datetime64() not in data.time.values:
-            raise ValueError(f"NORA3 does not contain the requested UTC hour: {time}")
-        subset = data[["wind_speed", "wind_direction"]].sel(time=time).isel(height4=0, **slices)
-        speed = subset.wind_speed.transpose("y", "x").values
-        bearing = np.deg2rad(subset.wind_direction.transpose("y", "x").values)
-        # Interpolate true east/north vectors rather than cyclic bearings.
-        winds = np.stack((-speed * np.sin(bearing), -speed * np.cos(bearing)), axis=-1)
-        if min(speed.shape) < 2:
-            raise ValueError("The DEM and its input buffer must be inside NORA3 coverage")
-        remap = RegularGridInterpolator(
-            (subset.y.values, subset.x.values), winds, bounds_error=False, fill_value=np.nan,
-        )
-        components = remap(np.stack((model_y, model_x), axis=-1))
-    if not np.isfinite(components).all():
-        raise ValueError("The DEM and its input buffer must have complete NORA3 wind coverage")
-
-    true_east, true_north = components[..., 0], components[..., 1]
-    to_geodetic = Transformer.from_crs(terrain_crs, terrain_crs.geodetic_crs, always_xy=True)
-    convergence = Proj(terrain_crs).get_factors(
-        *to_geodetic.transform(east_grid, north_grid)
-    ).meridian_convergence
-    grid_bearing = (np.rad2deg(np.arctan2(-true_east, -true_north)) - convergence) % 360
-
-    profile = dict(
-        driver="GTiff", count=1, dtype="float32", width=east.size, height=north.size,
-        crs=terrain_crs.to_wkt(), transform=from_origin(east[0] - spacing / 2, north[0] + spacing / 2, spacing, spacing),
-    )
-    speed_path, direction_path = folder / "speed.tif", folder / "direction.tif"
-    for path, values in ((speed_path, np.hypot(true_east, true_north)), (direction_path, grid_bearing)):
-        with rasterio.open(path, "w", **profile) as raster:
-            raster.write(values.astype("float32"), 1)
-    return speed_path, direction_path
 
 
 def make_illustrative_roughness(dem, output):
@@ -250,16 +193,16 @@ def main(*, sites=None):
         west, south, east, north = args.bounds
         if not (-180 <= west < east <= 180 and -80 <= south < north <= 84):
             parser.error("--bounds must be ordered WEST SOUTH EAST NORTH and lie within the UTM latitude range")
-    source = args.nora3_file or f"{NORA3_URL}/arome3km_1hr_{time:%Y%m}.nc"
+    reader = WindNinjaReaderNORA3(args.nora3_file)
     if sites is None:
-        run_case(args, time, source, bounds=args.bounds, work_dir=args.work_dir)
+        run_case(args, time, reader, bounds=args.bounds, work_dir=args.work_dir)
     else:
         for site in args.site or sites:
             print(f"Running site: {site}", flush=True)
-            run_case(args, time, source, bounds=sites[site], work_dir=args.work_dir / site)
+            run_case(args, time, reader, bounds=sites[site], work_dir=args.work_dir / site)
 
 
-def run_case(args, time, source, *, bounds, work_dir):
+def run_case(args, time, reader, *, bounds, work_dir):
     mesh_resolution = args.mesh_resolution
     if mesh_resolution is None and args.solver == "mass":
         mesh_resolution = args.resolution
@@ -285,14 +228,13 @@ def run_case(args, time, source, *, bounds, work_dir):
             variant="extended" if args.extended else "standard",
             roughness_length_grid=roughness, spatial_wind=args.spatial_wind,
             turbulence_model=args.turbulence_model,
-        ))
+        ), wind_reader=reader)
         with rasterio.open(adapter.dem) as terrain:
             west, south, east, north = transform_bounds(terrain.crs, "EPSG:4326", *terrain.bounds)
         area_label = (
             f"Simulated area (WGS84): lon {west:.4f} to {east:.4f}, lat {south:.4f} to {north:.4f}"
         )
-        inputs = stage_nora3(source, time, adapter.dem, scratch)
-        run_dir = adapter.prepare_gridded(speed_grid=inputs[0], direction_grid=inputs[1])
+        run_dir = adapter.prepare_from_reader(time=time)
     print(f"Run directory: {run_dir}\n{area_label}", flush=True)
     if args.solver == "momentum":
         mesh_label = args.mesh_choice if mesh_resolution is None else f"{mesh_resolution:g} m nominal"
@@ -311,7 +253,7 @@ def run_case(args, time, source, *, bounds, work_dir):
         grid = Grid(lon=np.linspace(west, east, output.width), lat=np.linspace(south, north, output.height))
 
     wind = adapter.decode(run_dir, grid=grid, time=time)
-    wind.meta.set({"wind_input": str(source), "windninja_native_resolution_m": args.resolution})
+    wind.meta.set({"wind_input": str(reader.source_for(time)), "windninja_native_resolution_m": args.resolution})
     wind.ds().to_netcdf(run_dir / "wind.nc")
     plot_run(run_dir, speed, direction, time, solver=args.solver, resolution=args.resolution, area_label=area_label)
     print(

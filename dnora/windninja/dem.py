@@ -10,6 +10,46 @@ from dnora.grid import Grid
 from .windninja import WindNinjaError
 
 
+def mesh_resolutions(dem: str | Path) -> dict[str, dict[str, float]]:
+    """Return WindNinja 4.0's nominal preset mesh spacings in metres for a DEM.
+
+    Both solvers use coarse, medium and fine (highest detail). These are the
+    default preset calculations before DEM resampling, not output pixel sizes.
+    """
+    import rasterio
+
+    with rasterio.open(dem) as terrain:
+        if terrain.crs is None or not terrain.crs.is_projected or terrain.crs.linear_units_factor[1] != 1:
+            raise ValueError("Mesh presets require a DEM in a projected metre CRS")
+        width = terrain.bounds.right - terrain.bounds.left
+        height = terrain.bounds.top - terrain.bounds.bottom
+        elevation = terrain.read(1, masked=True)
+    if elevation.mask.any() or not np.isfinite(elevation).all():
+        raise ValueError("Mesh presets require a DEM with complete, finite elevations")
+
+    names = ("coarse", "medium", "fine")
+    mass = {
+        name: (width + height) / (2 * math.sqrt(count))
+        for name, count in zip(names, (4000, 10000, 20000))
+    }
+    relief = float(elevation.max()) - float(elevation.min())
+    block_height = max(0.1 * max(width, height), 1.1 * relief)
+    block_volume = width * height * 0.95 * block_height
+    momentum = {}
+    for name, count in zip(names, (25000, 50000, 100000)):
+        side = (block_volume / (count / 2)) ** (1 / 3)
+        lowest_layer = int(width / side) * int(height / side)
+        if lowest_layer == 0:
+            raise ValueError(f"DEM is too narrow for the {name} momentum mesh preset")
+        refined_cells = rounds = 0
+        while refined_cells < count / 2:
+            refined_cells += 7 * lowest_layer
+            lowest_layer *= 4
+            rounds += 1
+        momentum[name] = side / (2 * rounds)
+    return {"mass": mass, "momentum": momentum}
+
+
 def import_dem(
     grid: Grid,
     destination: str | Path,

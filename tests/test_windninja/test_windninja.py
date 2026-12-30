@@ -7,11 +7,15 @@ import subprocess
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from dnora.grid import Grid
 from dnora.modelrun import ModelRun
 from dnora.wind import Wind
-from dnora.windninja import RasterRoughness, WindNinja, WindNinjaConfig, WindNinjaError, import_dem, import_roughness
+from dnora.windninja import (
+    RasterRoughness, WindNinja, WindNinjaConfig, WindNinjaError, WindNinjaReaderNORA3,
+    import_dem, import_roughness, mesh_resolutions,
+)
 
 rasterio = pytest.importorskip("rasterio")
 pyproj = pytest.importorskip("pyproj")
@@ -25,6 +29,17 @@ def write_raster(path, values, crs="EPSG:3857", transform=None):
         transform=transform or rasterio.transform.from_origin(-100, 100, 100, 100),
     ) as dataset:
         dataset.write(values, 1)
+
+
+def test_mesh_resolutions_for_lysefjord_domain(tmp_path):
+    dem = tmp_path / "elevation.tif"
+    elevation = np.zeros((237, 354))
+    elevation[0, 0] = 1049.4835
+    write_raster(dem, elevation, "EPSG:32632", rasterio.transform.from_origin(339000, 6549000, 50, 50))
+
+    presets = mesh_resolutions(dem)
+    assert presets["mass"] == pytest.approx({"coarse": 233.61, "medium": 147.75, "fine": 104.48}, abs=0.01)
+    assert presets["momentum"] == pytest.approx({"coarse": 152.22, "medium": 120.81, "fine": 47.95}, abs=0.01)
 
 
 @pytest.fixture
@@ -55,15 +70,17 @@ def test_prepare_and_execute(adapter, monkeypatch):
         assert "DISPLAY" not in env and "WAYLAND_DISPLAY" not in env
         assert env["APPIMAGE_EXTRACT_AND_RUN"] == "1"
         assert stderr == subprocess.STDOUT and check and timeout == 5
-        stdout.write("solver error\n")
+        stdout.write("mesh progress\n" * 1000 + "ERROR: The requested mesh resolution is too coarse.\n")
         raise subprocess.CalledProcessError(2, command)
 
     monkeypatch.setenv("DISPLAY", ":0")
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
     monkeypatch.setattr(subprocess, "run", fail)
-    with pytest.raises(WindNinjaError, match=r"extended/momentum.*windninja\.log"):
+    with pytest.raises(WindNinjaError, match=r"extended/momentum.*windninja\.log") as error:
         adapter.execute(first)
-    assert (first / "windninja.log").read_text() == "solver error\n"
+    assert "The requested mesh resolution is too coarse." in str(error.value)
+    assert str(error.value).count("mesh progress") < 12
+    assert (first / "windninja.log").read_text().count("mesh progress") == 1000
 
 
 def test_rejects_geographic_dem(adapter):
@@ -195,6 +212,106 @@ def test_prepare_extended_momentum(adapter):
     assert config["run"].getboolean("spatial_wind")
     assert config["run"]["turbulence_model"] == "realizableKE"
     assert (run_dir / config["run"]["roughness_length_grid"]).read_bytes() == roughness.read_bytes()
+
+
+def test_run_with_wind_reader(adapter, monkeypatch):
+    scratch_folders = []
+
+    def read_wind(*, dem, time, folder):
+        assert dem == adapter.dem
+        assert time.isoformat() == "2022-04-01T12:00:00"
+        scratch_folders.append(folder)
+        speed, direction = folder / "speed.tif", folder / "direction.tif"
+        write_raster(speed, [[5, 5], [5, 5]])
+        write_raster(direction, [[270, 270], [270, 270]])
+        return speed, direction
+
+    def execute(run_dir):
+        assert not scratch_folders[0].exists()
+        assert "initialization_method = griddedInitialization" in (run_dir / "run.cfg").read_text()
+        for name, suffix in (("speed", "vel"), ("direction", "ang")):
+            (run_dir / f"output/case_{suffix}.tif").write_bytes((run_dir / f"input_{name}.tif").read_bytes())
+
+    ninja = WindNinja(adapter.config, wind_reader=read_wind)
+    monkeypatch.setattr(ninja, "execute", execute)
+    grid = Grid(lon=0, lat=0)
+    time = "2022-04-01T14:00+02:00"
+    with pytest.raises(ValueError, match="not both"):
+        ninja.run(grid=grid, time=time, speed=5, direction=270)
+    with pytest.raises(ValueError, match="both speed and direction"):
+        adapter.run(grid=grid, time=time, speed=5)
+    wind = ninja.run(grid=grid, time=time)
+    assert len(scratch_folders) == 1
+    np.testing.assert_allclose(wind.u(), 5)
+    np.testing.assert_allclose(wind.v(), 0, atol=1e-12)
+
+
+def test_nora3_reader_projects_buffered_wind(tmp_path):
+    crs = pyproj.CRS.from_epsg(32632)
+    dem = tmp_path / "dem.tif"
+    write_raster(dem, [[10, 20], [30, 40]], crs.to_wkt(),
+                 rasterio.transform.from_origin(350100, 6540100, 100, 100))
+    x = np.arange(338000, 362000, 3000)
+    y = np.arange(6530000, 6550000, 3000)
+    dims = ("time", "height4", "y", "x")
+    shape = (2, 1, y.size, x.size)
+    source = tmp_path / "nora3.nc"
+    xr.Dataset(
+        {
+            "wind_speed": (dims, np.full(shape, 5.0)),
+            "wind_direction": (dims, np.broadcast_to(np.resize([359.0, 1.0], x.size), shape)),
+            "projection_lambert": xr.DataArray(0, attrs=crs.to_cf()),
+        },
+        coords={
+            "time": np.array(["2022-04-01T08:00", "2022-04-01T12:00"], dtype="datetime64[ns]"),
+            "height4": [10.0], "x": x, "y": y,
+        },
+    ).to_netcdf(source)
+
+    reader = WindNinjaReaderNORA3(source)
+    with pytest.raises(
+        ValueError, match="does not contain the requested UTC hour: 2022-04-01 11:00:00",
+    ) as error:
+        reader(dem=dem, time="2022-04-01T11:00Z", folder=tmp_path)
+    assert "Nearest available timestep: 2022-04-01 12:00:00 UTC" in str(error.value)
+    assert str(source) in str(error.value)
+    speed, direction = reader(dem=dem, time="2022-04-01T14:00+02:00", folder=tmp_path)
+    with rasterio.open(dem) as terrain, rasterio.open(speed) as velocity, rasterio.open(direction) as bearing:
+        assert velocity.crs == bearing.crs == terrain.crs
+        assert velocity.transform == bearing.transform
+        assert velocity.res == (3000, 3000)
+        assert velocity.bounds.left < terrain.bounds.left < terrain.bounds.right < velocity.bounds.right
+        assert velocity.bounds.bottom < terrain.bounds.bottom < terrain.bounds.top < velocity.bounds.top
+        np.testing.assert_allclose(velocity.read(1), 5, atol=0.01)
+        to_lonlat = pyproj.Transformer.from_crs(crs, 4326, always_xy=True)
+        lon, lat = to_lonlat.transform(*bearing.xy(*np.indices(bearing.shape)))
+        convergence = pyproj.Proj(crs).get_factors(lon, lat).meridian_convergence
+        true_angle = (bearing.read(1).ravel() + convergence + 180) % 360 - 180
+        np.testing.assert_allclose(abs(true_angle), 0.933, atol=0.01)
+
+
+def test_nora3_reader_uses_utc_month_in_remote_url():
+    url = WindNinjaReaderNORA3().source_for("2022-05-01T00:00+02:00")
+    assert url == (
+        "https://thredds.met.no/thredds/dodsC/nora3_subset_atmos/atm_hourly_v2/arome3km_1hr_202204.nc"
+    )
+
+
+def test_nora3_reader_reports_unavailable_server(adapter, monkeypatch):
+    reader = WindNinjaReaderNORA3()
+    time = "2025-10-03T00:00Z"
+    failure = OSError("NetCDF: I/O failure")
+
+    def fail_open(source, *, engine):
+        assert source == reader.source_for(time)
+        assert engine == "netcdf4"
+        raise failure
+
+    monkeypatch.setattr(xr, "open_dataset", fail_open)
+    with pytest.raises(OSError, match="The server or dataset may be unavailable") as error:
+        reader(dem=adapter.dem, time=time, folder=adapter.dem.parent)
+    assert reader.source_for(time) in str(error.value)
+    assert error.value.__cause__ is failure
 
 
 @pytest.mark.parametrize("values, message", [

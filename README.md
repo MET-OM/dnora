@@ -51,29 +51,36 @@ Several examples/scripts to help you start with dnora can be found at [dnora_tut
 
 From the DNORA checkout, install with `pip install -e '.[windninja]'`. Get an
 executable WindNinja 4.0 CLI or AppImage separately; DNORA does not bundle it.
-Given an existing DNORA `ModelRun` named `model`, downscale one wind snapshot:
+Given a DNORA `ModelRun` named `model` with timezone-naive UTC time bounds,
+configure a reader and an executer to downscale one NORA3 snapshot on the model grid:
 
 ```python
-from dnora.windninja import WindNinja, WindNinjaConfig
+from dnora.windninja import WindNinja, WindNinjaConfig, WindNinjaReaderNORA3
 
+reader = WindNinjaReaderNORA3()  # Or pass a local NORA3 NetCDF path.
 adapter = WindNinja(WindNinjaConfig(
 		executable="/path/to/WindNinja.AppImage",
 		dem="/path/to/elevation.tif",
 		work_dir="./windninja-runs",
 		solver="mass",  # or "momentum" with an OpenFOAM-enabled executable
-))
-model["wind"] = adapter.run(
-		speed=5.0, direction=270.0, grid=model.grid(), time="2026-11-26T12:00:00Z",
-)
+), wind_reader=reader)
+model["wind"] = adapter.run(grid=model.grid(), time="2022-04-01T12:00:00")
 ```
+
+Like other DNORA workflows, the executer returns data to the `ModelRun` for
+inspection or export, for example with `dnora.export.Netcdf(model).export_wind()`.
+The reader reuses DNORA's NORA3 product definition but reads the source directly
+without Fimex. It interpolates wind components once, onto a buffered 3 km grid
+in the DEM projection, and stages the 10 m forcing as speed and direction rasters.
 
 - The DEM defines the solver domain. Use a self-contained, single-band,
 	north-up elevation GeoTIFF with square pixels in a local metre projection
-	such as UTM, and elevations in metres. Do not pass DNORA bathymetry.
-- The `run` shortcut uses domain-average initialization. Input speed is in
-	m/s, and direction is where the wind comes **from**, clockwise from true
-	north. Input and output heights default to 10 m above ground. `time` labels
-	the snapshot in UTC; it does not drive the solver.
+	such as UTM, and elevations in metres. Use `import_dem(model.grid(), ...)`
+	to build one from the model grid. Do not pass DNORA bathymetry.
+- Without a reader, pass `speed` and `direction` to `run` for domain-average
+	initialization (m/s and wind-from degrees clockwise from true north).
+	Input and output heights default to 10 m above ground. `time` selects the
+	NORA3 snapshot in UTC when using that reader and labels the output.
 - The result is a DNORA `Wind` with `u` (eastward) and `v` (northward) in m/s,
 	shaped `(time, lat, lon)`. The target must be a rectilinear WGS84 grid. DNORA
 	applies local meridian convergence to WindNinja's grid-relative GeoTIFF
@@ -83,7 +90,8 @@ model["wind"] = adapter.run(
 	`RuntimeError` subclass also covers solver failures and unreadable output.
 - Each run keeps its staged DEM, config, log and georeferenced rasters under
 	`work_dir`. Read `model.wind().ds().attrs["windninja_run_dir"]` for the path.
-	You can also call `prepare`, `execute` and `decode` separately. By default,
+	You can also call `prepare_from_reader` (or `prepare_gridded` for existing
+	GeoTIFFs), `execute` and `decode` separately. By default,
 	AppImages run without FUSE; set `extract_and_run=False` for direct launch
 	or a conventional CLI.
 - `variant` identifies the explicitly configured build (`standard` by
@@ -103,9 +111,10 @@ Use the extended WindNinja executable with `solver="momentum"` and
 	treats custom `z0` as effective ground roughness, without a separate
 	vegetation height or displacement. No land-cover-to-roughness conversion
 	is performed.
-- `spatial_wind=True`: use `prepare_gridded` or `run_gridded` with speed in
-	m/s and wind-from directions clockwise from grid north. Leave a margin
-	around the DEM when preparing the rasters for WindNinja's mesh resampling.
+- `spatial_wind=True`: supply a `wind_reader` or use `prepare_gridded` with
+	precomputed speed in m/s and wind-from directions clockwise from grid north.
+	The NORA3 reader provides the margin around the DEM that WindNinja needs
+	for mesh resampling.
 	The initial interior and lateral inflow use local projected wind;
 	outflow is determined by the solved flux on each face. The input is one
 	reference-height wind field, not a time series or a 3-D atmospheric profile.
