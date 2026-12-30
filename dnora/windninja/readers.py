@@ -18,10 +18,14 @@ NORA3_SPACING_M = 3000
 
 @dataclass(frozen=True)
 class WindNinjaReaderNORA3:
-    """Format one NORA3 hour over a DNORA grid's projected elevation raster.
+    """Stage one NORA3 10 m wind snapshot around a projected DEM.
 
     Supply a local NORA3 NetCDF or OPeNDAP URL, or omit it to read the
-    monthly MET Norway product directly. Fimex is not required.
+    monthly MET Norway product directly. Fimex is not required. The selected
+    time must be an available exact UTC hour, and the source must cover the
+    DEM and its buffer. True east/north components are interpolated onto a
+    buffered 3 km grid in the DEM CRS before conversion to grid-relative
+    wind-from bearings.
     """
 
     source: str | Path | None = None
@@ -40,7 +44,13 @@ class WindNinjaReaderNORA3:
     def __call__(
         self, *, dem: str | Path, time: str | pd.Timestamp, folder: Path,
     ) -> tuple[Path, Path]:
-        """Write buffered GeoTIFFs with speed in m/s and FROM direction from grid north."""
+        """Write speed and direction GeoTIFFs in ``folder`` and return their paths.
+
+        The speed is in m/s and direction is wind-from degrees clockwise
+        from grid north. ``time`` is converted to UTC; naive times mean UTC.
+        Missing hours, incomplete coverage, and inaccessible sources raise
+        errors rather than yielding a partial wind field.
+        """
         import rasterio
         from pyproj import CRS, Proj, Transformer
         from rasterio.transform import from_origin

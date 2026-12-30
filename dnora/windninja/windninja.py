@@ -23,7 +23,28 @@ class WindNinjaError(RuntimeError):
 
 @dataclass(frozen=True)
 class WindNinjaConfig:
-    """Local executable, elevation DEM and solver settings for WindNinja."""
+    """Configure one-snapshot runs of a separately installed WindNinja CLI.
+
+    ``executable`` is the CLI or AppImage; ``dem`` is a single-band,
+    north-up elevation GeoTIFF with square pixels in a projected metre CRS.
+    Each run is retained in a new directory under ``work_dir``.
+
+    ``solver`` selects mass conservation or momentum, while ``variant``
+    identifies the supplied standard or extended executable; it does not
+    select or download one. ``extract_and_run`` enables AppImage extraction.
+    ``num_threads``, ``timeout``, ``vegetation``, and the input/output wind
+    heights control the CLI run. Heights are metres above ground.
+
+    ``mesh_choice`` selects a preset unless ``mesh_resolution_m`` is set.
+    ``output_resolution_m`` controls output pixel spacing; when omitted it
+    defaults to the explicit mesh resolution, if any. Otherwise WindNinja
+    chooses the output spacing.
+
+    ``roughness_length_grid`` (positive metres, exactly DEM-aligned),
+    ``spatial_wind``, and ``turbulence_model`` require an extended momentum
+    executable. These options require the corresponding extended OpenFOAM 11
+    implementation; they are independent and disabled by default.
+    """
 
     executable: str | Path
     dem: str | Path
@@ -76,7 +97,19 @@ class _WindReader(Protocol):
 
 
 class WindNinja:
-    """Run a local WindNinja executable without requiring a GUI."""
+    """Stage, execute, and decode a local WindNinja run without a GUI.
+
+    ``wind_reader`` is optional and is called with keyword arguments ``dem``
+    (the resolved elevation path), ``time``, and ``folder`` (a temporary
+    directory). It returns speed and direction GeoTIFF paths in that order.
+    The rasters must share a north-up square-pixel grid in the DEM CRS,
+    cover the DEM, and contain speed in m/s and wind-from bearings clockwise
+    from grid north. Provide an extra buffer for solver mesh resampling.
+
+    Use :meth:`run` for a reader or scalar wind, or call
+    :meth:`prepare_gridded`, :meth:`execute`, and :meth:`decode` explicitly.
+    Each prepared run persists under ``config.work_dir``.
+    """
 
     def __init__(self, config: WindNinjaConfig, *, wind_reader: _WindReader | None = None):
         self.config = config
@@ -86,7 +119,11 @@ class WindNinja:
         self.work_dir = Path(config.work_dir).expanduser().resolve()
 
     def prepare(self, *, speed: float, direction: float) -> Path:
-        """Stage one domain-average run (m/s, degrees clockwise from true north)."""
+        """Stage domain-average wind and return the new run directory.
+
+        Speed is in m/s; direction is a wind-from bearing clockwise from true
+        north in [0, 360]. This path is incompatible with ``spatial_wind``.
+        """
         if self.config.spatial_wind:
             raise ValueError("spatial_wind requires prepare_gridded or a wind_reader")
         if not math.isfinite(speed) or speed < 0:
@@ -100,7 +137,12 @@ class WindNinja:
         })
 
     def prepare_gridded(self, *, speed_grid: str | Path, direction_grid: str | Path) -> Path:
-        """Stage aligned projected GeoTIFFs (m/s and FROM degrees from grid north)."""
+        """Copy gridded wind and return a run directory ready for execution.
+
+        Inputs must be single-band GeoTIFFs sharing the same north-up,
+        square-pixel grid and DEM CRS, covering the DEM. Speed is in m/s and
+        wind-from direction is clockwise from grid north in degrees.
+        """
         return self._prepare({
             "initialization_method": "griddedInitialization",
             "input_speed_grid": "input_speed.tif",
@@ -108,7 +150,12 @@ class WindNinja:
         }, {"input_speed.tif": speed_grid, "input_direction.tif": direction_grid})
 
     def prepare_from_reader(self, *, time: str | pd.Timestamp) -> Path:
-        """Read winds around the DEM, then stage them for one run."""
+        """Call the configured reader and copy its rasters into a new run.
+
+        Reader output is created in temporary scratch space, which is removed
+        after staging. ``time`` is passed to the reader as supplied; unlike
+        :meth:`run`, this method does not normalize it first.
+        """
         if self.wind_reader is None:
             raise ValueError("prepare_from_reader requires a wind_reader")
         with tempfile.TemporaryDirectory() as scratch:
@@ -217,7 +264,12 @@ class WindNinja:
         return run_dir
 
     def execute(self, run_dir: Path) -> None:
-        """Run the staged config and retain combined stdout/stderr in its log."""
+        """Run ``run.cfg`` in the staged directory and retain combined output.
+
+        Standard output and errors are written to a new ``windninja.log``.
+        Launch and solver failures raise :class:`WindNinjaError` with the log
+        path; a failed process also includes a bounded tail where available.
+        """
         run_dir = Path(run_dir).resolve()
         config_file = run_dir / "run.cfg"
         if not config_file.is_file():
@@ -258,14 +310,27 @@ class WindNinja:
             ) from exc
 
     def decode(self, run_dir: Path, *, grid: Grid, time: str | pd.Timestamp) -> Wind:
-        """Read native GeoTIFFs and bilinearly remap true east/north components."""
+        """Remap one matching native speed/direction pair to a DNORA grid.
+
+        The target has one-dimensional WGS84 longitude and latitude axes.
+        Bearings are converted to true east/north components before bilinear
+        interpolation. Uncovered or NoData targets remain NaN; an entirely
+        uncovered target raises :class:`WindNinjaError`. ``time`` labels the
+        result in UTC, with timezone-aware values converted to naive UTC.
+        """
         return self._decode(Path(run_dir).resolve(), *_target(grid, time))
 
     def run(
         self, *, grid: Grid, time: str | pd.Timestamp,
         speed: float | None = None, direction: float | None = None,
     ) -> Wind:
-        """Run one snapshot using the reader or a scalar wind, and return DNORA Wind."""
+        """Stage, execute, and decode one snapshot as a DNORA :class:`Wind`.
+
+        Supply either a configured reader or both scalar ``speed`` (m/s) and
+        ``direction`` (wind-from degrees clockwise from true north), not both
+        input modes. ``time`` labels the output and is passed as naive UTC to
+        the reader. Use :meth:`prepare_gridded` for already staged rasters.
+        """
         target = _target(grid, time)
         if self.wind_reader is not None:
             if speed is not None or direction is not None:

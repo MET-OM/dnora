@@ -9,7 +9,14 @@ import numpy as np
 
 @dataclass(frozen=True)
 class RasterRoughness:
-    """Read a z0 raster in metres or convert land-cover codes with an explicit lookup."""
+    """Sample a roughness or land-cover raster on an open DEM's grid.
+
+    ``source`` may be a local path or accessible remote raster.
+    ``class_to_z0`` maps all sampled land-cover codes to positive roughness
+    lengths in metres. For a metre-valued source instead,
+    ``zero_roughness_m`` optionally replaces valid zeros; it does not fill
+    NoData. Sampling uses nearest-neighbor reprojection.
+    """
 
     source: str | Path
     class_to_z0: Mapping[int, float] | None = None
@@ -64,7 +71,9 @@ def import_roughness(dem: str | Path, destination: str | Path, *, reader) -> Pat
     """Write WindNinja z0 on the exact DEM grid, without modifying the DEM.
 
     A reader is called with the open DEM and returns a pair of aligned
-    metre-valued data and provenance tags. See :class:`RasterRoughness`.
+    2-D metre-valued data and provenance tags. See :class:`RasterRoughness`.
+    Values must be finite and positive over the whole DEM. Returns the new
+    GeoTIFF path; an existing destination is not overwritten.
     """
     import rasterio
 

@@ -15,6 +15,9 @@ def mesh_resolutions(dem: str | Path) -> dict[str, dict[str, float]]:
 
     Both solvers use coarse, medium and fine (highest detail). These are the
     default preset calculations before DEM resampling, not output pixel sizes.
+    The returned mapping is keyed by solver (``mass`` or ``momentum``),
+    then preset. The DEM must have a projected metre CRS and finite,
+    complete elevations.
     """
     import rasterio
 
@@ -62,6 +65,9 @@ def import_dem(
     The geographic grid bounds select the area; its spacing and bathymetry
     are not used. By default, read the intersecting Copernicus GLO-30 tiles.
     A local or remote georeferenced elevation raster can be supplied instead.
+    ``resolution_m`` sets the DEM pixel size, independently of the solver
+    mesh and output resolution. Return the destination path; an existing
+    destination or incomplete source coverage raises an error.
     """
     import rasterio
     from rasterio.transform import from_origin
